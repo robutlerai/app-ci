@@ -1,0 +1,104 @@
+# The Robutler platform library release workflow (reusable).
+#
+# A platform library's repository (for example robutlerai/app-shared) calls this when a release tag is pushed. It asks
+# the Robutler portal to release the library from that tag: the portal reads the tagged commit from GitHub itself,
+# checks every file and that every peer the library names is already served, and releases it as the library's next
+# release. A tag that is not newer than the ones the library was released from releases nothing.
+#
+# Proof of who is releasing: GitHub's own identity token for this run, nothing else. Nothing is stored in the
+# repository. The portal accepts it only for the repository it holds for the library (by GitHub's ids), for a release
+# tag, and only when the run used THIS workflow at a released version tag (the caller's `uses:` line ends in `@v1`).
+#
+# The caller grants `id-token: write` and `contents: read`. The job runs in the caller's GitHub Environment named by
+# `environment` (dev, staging or production), so that Environment's required reviewers approve the release. This
+# workflow checks out nothing and runs no code from the calling repository.
+name: Release a Robutler platform library
+
+on:
+  workflow_call:
+    inputs:
+      library:
+        description: "The library's name in the portal, for example shared."
+        required: true
+        type: string
+      environment:
+        description: 'Which portal to release to: dev, staging or production.'
+        required: true
+        type: string
+    outputs:
+      outcome:
+        description: 'released or unchanged.'
+        value: ${{ jobs.release.outputs.outcome }}
+      root:
+        description: 'The root of the released tree, the value an app pins.'
+        value: ${{ jobs.release.outputs.root }}
+      release:
+        description: 'The release, as release/<n>.'
+        value: ${{ jobs.release.outputs.release }}
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  release:
+    name: Release (GitHub identity token)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The caller's GitHub Environment of the same name: its protection rules (required reviewers, the tags allowed to
+    # deploy) hold before this job starts, so a release to staging or production waits for its reviewer here, on the
+    # job that asks for the identity token, whatever the calling workflow looks like.
+    environment: ${{ inputs.environment }}
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      outcome: ${{ steps.release.outputs.outcome }}
+      root: ${{ steps.release.outputs.root }}
+      release: ${{ steps.release.outputs.release }}
+    steps:
+      - name: Release
+        id: release
+        shell: bash
+        env:
+          LIBRARY: ${{ inputs.library }}
+          TARGET: ${{ inputs.environment }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          case "$TARGET" in
+            production) HOST="robutler.ai" ;;
+            staging)    HOST="staging.robutler.net" ;;
+            dev)        HOST="dev.robutler.net" ;;
+            *) echo "::error::environment must be dev, staging or production"; exit 2 ;;
+          esac
+          if [[ ! "$REF" =~ ^refs/tags/v[0-9][0-9a-z._-]*$ ]]; then
+            echo "::error::A release is a tag: v, a digit, then lower case letters, digits, '.', '_' or '-'. This run is for $REF."
+            exit 2
+          fi
+          if [[ ! "$LIBRARY" =~ ^[a-z][a-z0-9-]{0,39}$ ]]; then
+            echo "::error::library is the library's name in the portal, for example shared"; exit 2
+          fi
+          # One identity token per request, for this environment's audience only. It is never printed.
+          OIDC=$(curl -sS --fail-with-body -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=robutler-apps:$HOST" | jq -r '.value // empty')
+          if [[ -z "$OIDC" ]]; then
+            echo "::error::GitHub issued no identity token. The calling job needs 'permissions: id-token: write'."
+            exit 2
+          fi
+          echo "::add-mask::$OIDC"
+          STATUS=$(curl -sS -o response.json -w '%{http_code}' -X POST "https://$HOST/api/libraries/$LIBRARY/release/ci" \
+            -H "Authorization: Bearer $OIDC" -H 'Content-Type: application/json' \
+            --data "$(jq -cn --arg ref "${REF#refs/tags/}" --arg sha "$SHA" '{ref: $ref, sha: $sha}')")
+          OUTCOME=$(jq -r '.outcome // empty' response.json 2>/dev/null || true)
+          echo "outcome=$OUTCOME" >> "$GITHUB_OUTPUT"
+          echo "root=$(jq -r '.root // empty' response.json 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+          echo "release=$(jq -r '.release // empty' response.json 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+          case "$STATUS" in
+            200) echo "Release: $OUTCOME ($(jq -r '.repo + "@" + .sha + " (" + .ref + ") root " + .root + " " + (.release // "")' response.json))"
+                 jq -r '.peers[]? | "  peer " + .pin' response.json ;;
+            *)   echo "::error::Release refused ($STATUS): $(jq -r '(.error.code // "unknown") + ": " + (.error.message // "no message")' response.json 2>/dev/null || echo 'no answer')"
+                 jq -r '.missing[]? | "  not served: " + .' response.json 2>/dev/null || true
+                 exit 1 ;;
+          esac

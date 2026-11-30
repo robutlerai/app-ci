@@ -82,26 +82,74 @@ approve it in the portal, exactly as for a version that would let the app reach 
 It checks out nothing and runs no code from your repository. It builds nothing: the tagged commit already holds
 the files the app serves.
 
+## Release a platform library
+
+`library-release.yml` releases one of the Robutler platform's own libraries (for example `shared`) from a version tag
+of the library's repository. Only the repositories the portal holds for its libraries can use it: the portal binds
+the run to the library's repository by GitHub's ids, so any other repository is refused.
+
+```yaml
+name: Release
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  dev:
+    permissions:
+      id-token: write
+      contents: read
+    uses: robutlerai/app-ci/.github/workflows/library-release.yml@v1
+    with:
+      library: shared
+      environment: dev
+```
+
+It takes no secret and has no `credential` input: the proof is GitHub's identity token for the run, always. The job
+runs in the calling repository's GitHub Environment named by `environment`, so give `staging` and `production`
+required reviewers there and a release to them waits for one.
+
+| Input | Required | Meaning |
+| --- | --- | --- |
+| `library` | yes | The library's name in the portal |
+| `environment` | yes | `dev`, `staging` or `production` |
+
+| Output | Meaning |
+| --- | --- |
+| `outcome` | `released` or `unchanged` |
+| `root` | The root of the released tree, the value an app pins |
+| `release` | The release, as `release/<n>` |
+
+The portal reads the tagged commit from GitHub, checks every file, and checks that every library the release names
+as a peer is already served. A peer that is not served refuses the release and is named in the log. Library releases
+move forward only: a tag that is not newer than every tag the library was released from, or a commit it was released
+from before, releases nothing.
+
 ## Versions of this workflow
 
 The portal accepts a run of this workflow only when both of these hold:
 
 - the caller's `uses:` line names a released major version tag (`@v1`);
-- the commit that tag is on is one of the commits the portal lists as reviewed.
+- the id GitHub reports for that tag is one the portal lists as reviewed.
 
-The second check means that moving a version tag does not change what the portal accepts. A tag moved to a commit
-the portal does not list is refused for every app until that commit is listed.
+GitHub reports the id that `git rev-parse <tag>` prints. For an annotated tag (`v1` is one) that is the tag's own
+object, not the commit it points at, so the portal lists both for every version. Either way, moving or re-making a
+version tag does not change what the portal accepts: the new tag is refused for every app until its ids are listed.
 
 ### How a new release of app-ci is admitted
 
-1. The change to `release.yml` is reviewed and merged to `main` in this repository.
-2. The full 40 character id of the merged commit is added to the portal's list of accepted commits
-   (`APP_CI_WORKFLOW_SHAS` in `lib/casfs/github-oidc.ts`) in a reviewed change to the portal, next to the commits
-   already there, and that portal change is deployed to every environment that accepts CI releases.
-3. Only then is the version tag put on the commit: `v1` is moved for a compatible change, and a new major tag
-   (`v2`) is created for a change callers must opt into. A new major tag is also added to the portal's list of
-   accepted workflow versions (`APP_CI_WORKFLOW_REFS`) in step 2.
-4. The commit the tag was on before stays in the portal's list until no run can still be using it, then it is
+1. The change to `release.yml` or `library-release.yml` is reviewed and merged to `master` in this repository.
+2. The version tag is made on the merged commit LOCALLY and not pushed yet: `v1` is moved for a compatible change
+   (`git tag -a -f v1 <commit>`), and a new major tag (`v2`) is created for a change callers must opt into. A tag
+   object's id is fixed when it is made, so it is known before anyone can use it.
+3. Both ids, `git rev-parse <tag>` and `git rev-parse '<tag>^{commit}'`, are added to the portal's list of reviewed
+   versions (`APP_CI_WORKFLOW_VERSIONS` in `lib/casfs/github-oidc.ts`) in a reviewed change to the portal, and that
+   change is deployed to every environment that accepts CI releases. A new major tag is also added to the portal's
+   lists of accepted workflow versions (`APP_CI_WORKFLOW_REFS` for `release.yml`, `LIBRARY_CI_WORKFLOW_REFS` for
+   `library-release.yml`) in the same change. One list of reviewed versions covers both workflows.
+4. Only then is the tag pushed (`git push -f origin v1`). Pushed earlier, every run that uses it is refused until
+   step 3 is deployed.
+5. The ids the tag was on before stay in the portal's list until no run can still be using them, then they are
    removed.
 
 Version tags in this repository are protected: only the maintainers of the Robutler organisation can create or

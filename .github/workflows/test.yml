@@ -1,4 +1,4 @@
-# The Robutler app test workflow (reusable, app-ci v1.1).
+# The Robutler app test workflow (reusable, app-ci v1.2).
 #
 # An app's repository calls this from its check workflow. It runs the repository's own check (test/check.mjs), then
 # every test/*.test.mjs against exactly the libraries the app loads: app/widget.json `libs` pins each library release by
@@ -22,7 +22,7 @@ on:
         description: 'The app-ci version whose test runner is used. Keep it equal to the version in your uses: line.'
         required: false
         type: string
-        default: v1.1
+        default: v1.2
 
 permissions:
   contents: read

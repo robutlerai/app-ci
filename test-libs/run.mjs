@@ -1,4 +1,4 @@
-// run.mjs: run an app repository's tests against exactly the libraries the app loads (app-ci v1.1).
+// run.mjs: run an app repository's tests against exactly the libraries the app loads (app-ci v1.2).
 //
 // An app that left the portal loads shared code from pinned library releases: app/widget.json `libs` maps a name to the
 // root hash of one release tree (`"shared": "5d7cd762..."`), and the platform serves that tree at
@@ -20,7 +20,14 @@
 // imports of the tests and the app into the release, adds test/libs.json's extra files (what a test reads by a name it
 // builds, a .wasm or a .json), and writes the lock. In CI the lock alone decides what is fetched.
 //
-// A library pinned as an npm package (`npm:x@v`) is not materialised here; a test that reaches one fails with its name.
+// A vendored npm package pinned with its root (`"yjs": "npm:yjs@13.6.30#<root>"`, what a release freezes) is
+// materialised the same way since v1.2: the platform serves it at <lib origin>/lib/npm/<package>/<root>/<path>, its
+// provenance.json maps each bare specifier the package answers ('yjs', 'lib0/encoding') to a file in that tree, and the
+// resolve hook uses exactly that table, as the frame's import map does. So a test that imports 'yjs' gets the yjs the
+// app loads, patch included, and a package reaching another by bare specifier (yjs -> lib0) gets the other's pin. The
+// lock records these files under "npm:<package>" with the same sha256 rule; provenance.json and package.json (which
+// tells node the module type) are always locked. A pin without a root (a draft's), or a bare specifier no pinned
+// package answers, is not materialised and fails with its name.
 //
 // Usage, from the app repository's root:  node <app-ci>/test-libs/run.mjs [--write-lock [--lock-only]] [--portal URL] [--only a.test.mjs,b.test.mjs]
 // No dependencies; node 22.
@@ -45,7 +52,29 @@ const manifest = JSON.parse(readFileSync('app/widget.json', 'utf8'));
 const ROOT_RE = /^[0-9a-f]{64}$/;
 // Only releases pinned by root are materialised; the name must be a plain path segment, it becomes a folder name.
 const LIBS = Object.fromEntries(Object.entries(manifest.libs || {}).filter(([n, v]) => typeof v === 'string' && ROOT_RE.test(v) && /^[a-z0-9][a-z0-9._-]*$/.test(n)));
-const libDir = (name) => (name === 'shared' ? join(REPO, '.ci/widgets/shared') : join(REPO, '.ci/lib', name));
+// Vendored npm packages pinned by root: the `libs` key must BE the package (the platform's rule), and the value carries
+// the root its release froze. Keyed in this script as 'npm:<package>', which no first-party name can spell.
+const NPM_PIN_RE = /^npm:((?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*)@([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+esm)?)#([0-9a-f]{64})$/;
+for (const [n, v] of Object.entries(manifest.libs || {})) {
+  const m = typeof v === 'string' ? NPM_PIN_RE.exec(v) : null;
+  if (m && m[1] === n) LIBS['npm:' + n] = m[3];
+}
+const isNpm = (name) => name.startsWith('npm:');
+const libDir = (name) => (name === 'shared' ? join(REPO, '.ci/widgets/shared') : isNpm(name) ? join(REPO, '.ci/npm', name.slice(4)) : join(REPO, '.ci/lib', name));
+// provenance.json `imports` of each pinned package, filled before any walk or run: bare specifier -> path in its tree.
+const NPM_IMPORTS = {};
+const NPM_ALWAYS = ['provenance.json', 'package.json'];
+// The package a bare specifier names ('@a/b/c' -> '@a/b', 'lib0/x' -> 'lib0'), when that package is pinned.
+const npmPkg = (spec) => { const m = /^((?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*)(?:\/|$)/.exec(spec); return m && LIBS['npm:' + m[1]] ? m[1] : null; };
+// A bare specifier through its package's table: the exact key, else the longest folder key ('lib0/' -> '') it starts with.
+function npmTarget(spec) {
+  const pkg = npmPkg(spec);
+  const t = pkg && NPM_IMPORTS[pkg];
+  if (!t) return null;
+  if (typeof t[spec] === 'string') return ['npm:' + pkg, safeRel(t[spec])];
+  const k = Object.keys(t).filter((x) => x.endsWith('/') && spec.startsWith(x)).sort((a, b) => b.length - a.length)[0];
+  return k ? ['npm:' + pkg, safeRel(posix.join(t[k] || '.', spec.slice(k.length)))] : null;
+}
 const LOCK = 'test/libs.lock.json';
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 // A path inside a release: relative, no '.' or '..' segments after normalising, no scheme.
@@ -59,7 +88,8 @@ async function libOrigin() {
 }
 // Three tries a file: a dropped connection is not a missing file. A 404 is an answer and is not retried.
 async function get(origin, name, path) {
-  const url = `${origin}/lib/${name}/${LIBS[name]}/${path.split('/').map(encodeURIComponent).join('/')}`;
+  const base = isNpm(name) ? `${origin}/lib/npm/${name.slice(4)}` : `${origin}/lib/${name}`;
+  const url = `${base}/${LIBS[name]}/${path.split('/').map(encodeURIComponent).join('/')}`;
   for (let i = 1; ; i++) {
     try {
       const r = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(60_000) });
@@ -76,6 +106,7 @@ const SPEC = /(?:import|export)\s[^'"`;]*?from\s*['"]([^'"]+)['"]|import\s*\(\s*
 const specs = (src) => [...src.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(SPEC)].map((m) => (m[1] || m[2] || m[3] || m[4]).replace(/[?#].*$/, ''));
 // Where a specifier lands, as [lib, path] inside a release, or null when it is the app's own file or not a library.
 function intoLib(spec, from /* [lib, path] or null for an app/test file */) {
+  if (npmPkg(spec)) return npmTarget(spec) || [spec, null];
   if (spec.startsWith('/widgets/shared/') && LIBS.shared) return ['shared', safeRel(spec.slice('/widgets/shared/'.length))];
   const at = /^@([a-z0-9._-]+)\/(.+)$/.exec(spec);
   if (at && LIBS[at[1]]) return [at[1], safeRel(at[2])];
@@ -84,12 +115,27 @@ function intoLib(spec, from /* [lib, path] or null for an app/test file */) {
   return null;
 }
 
+// Each pinned package's import table, from its provenance.json (fetched when writing the lock, read from the
+// materialised tree when running, where the lock has already checked its bytes).
+async function loadNpmTables(origin, fromDisk) {
+  for (const name of Object.keys(LIBS).filter(isNpm)) {
+    const bytes = fromDisk ? (existsSync(join(libDir(name), 'provenance.json')) ? readFileSync(join(libDir(name), 'provenance.json')) : null) : await get(origin, name, 'provenance.json');
+    if (!bytes) die(`${name} ${LIBS[name]} has no provenance.json`);
+    const p = JSON.parse(bytes.toString('utf8'));
+    if (p.package !== name.slice(4)) die(`${name} ${LIBS[name]}: provenance.json is for ${p.package}`);
+    NPM_IMPORTS[name.slice(4)] = Object.fromEntries(Object.entries(p.imports || {}).filter(([k, v]) => typeof v === 'string' && (k === p.package || k.startsWith(p.package + '/'))));
+  }
+}
+
 async function writeLock(origin) {
+  await loadNpmTables(origin, false);
   const extra = existsSync('test/libs.json') ? JSON.parse(readFileSync('test/libs.json', 'utf8')) : {};
   const walk = (d) => readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(d, e.name)) : [join(d, e.name)]));
   const seeds = [...walk('app'), ...walk('test')].filter((f) => /\.(m?js|html)$/.test(f));
   const queue = [];
-  for (const f of seeds) for (const s of specs(readFileSync(f, 'utf8'))) { const t = intoLib(s, null); if (t && t[1]) queue.push([...t, true]); }
+  for (const f of seeds) for (const s of specs(readFileSync(f, 'utf8'))) { const t = intoLib(s, null); if (t && !t[1] && npmPkg(s)) die(`${s} is not an entry of ${npmPkg(s)} (named in ${f})`); if (t && t[1]) queue.push([...t, true]); }
+  // A package that is reached gets its provenance and package.json too; a missing package.json is not an error.
+  const reached = new Set();
   for (const [name, list] of Object.entries(extra)) for (const p of list) { const r = safeRel(p); if (!LIBS[name] || !r) die(`test/libs.json names ${name}/${p}, which is no pinned release path`); queue.push([name, r, true]); }
   const lock = {};
   const seen = new Set();
@@ -101,6 +147,7 @@ async function writeLock(origin) {
     const bytes = await get(origin, name, path);
     if (!bytes) { if (needed) die(`${key} is not in release ${LIBS[name]} (named by the app, a test or test/libs.json)`); continue; }
     (lock[name] ||= { root: LIBS[name], files: {} }).files[path] = sha(bytes);
+    if (isNpm(name) && !reached.has(name)) { reached.add(name); queue.push([name, 'provenance.json', true], [name, 'package.json', false]); }
     if (/\.m?js$/.test(path)) for (const s of specs(bytes.toString('utf8'))) { const t = intoLib(s, [name, path]); if (t && t[1]) queue.push([...t, false]); }
   }
   for (const v of Object.values(lock)) v.files = Object.fromEntries(Object.entries(v.files).sort(([a], [b]) => a.localeCompare(b)));
@@ -113,6 +160,7 @@ async function materialise(origin) {
   const lock = JSON.parse(readFileSync(LOCK, 'utf8'));
   for (const [name, v] of Object.entries(lock)) {
     if (v.root !== LIBS[name]) die(`${LOCK} is for ${name} ${v.root}, app/widget.json pins ${LIBS[name] || 'nothing'}; run --write-lock again`);
+    if (isNpm(name) && !v.files['provenance.json']) die(`${LOCK} locks ${name} without its provenance.json; run --write-lock again`);
     for (const [p, want] of Object.entries(v.files)) {
       const path = safeRel(p);
       if (!path) die(`${LOCK} names ${name}/${p}, which is no release path`);
@@ -127,11 +175,26 @@ async function materialise(origin) {
   }
 }
 
-const HOOK = `
-const MAP = ${JSON.stringify(Object.fromEntries(Object.keys(LIBS).map((n) => [n, pathToFileURL(libDir(n) + '/').href])))};
+const hookSource = () => `
+const MAP = ${JSON.stringify(Object.fromEntries(Object.keys(LIBS).filter((n) => !isNpm(n)).map((n) => [n, pathToFileURL(libDir(n) + '/').href])))};
+const NPM = ${JSON.stringify(Object.fromEntries(Object.keys(NPM_IMPORTS).map((p) => [p, { dir: pathToFileURL(libDir('npm:' + p) + '/').href, imports: NPM_IMPORTS[p] }])))};
 const CI = ${JSON.stringify(pathToFileURL(join(REPO, '.ci') + '/').href)};
 const bare = (u) => { const x = new URL(u); x.search = ''; x.hash = ''; return x.href; };
+function npm(s) {
+  const p = /^((?:@[a-z0-9][a-z0-9._-]*\\/)?[a-z0-9][a-z0-9._-]*)(?:\\/|$)/.exec(s);
+  const t = p && NPM[p[1]];
+  if (!t) return null;
+  let path = typeof t.imports[s] === 'string' ? t.imports[s] : null;
+  if (path === null) {
+    const k = Object.keys(t.imports).filter((x) => x.endsWith('/') && s.startsWith(x)).sort((a, b) => b.length - a.length)[0];
+    if (k === undefined) throw new Error('test-libs: ' + s + ' is not an entry of the pinned ' + p[1]);
+    path = (t.imports[k] ? t.imports[k].replace(/\\/?$/, '/') : '') + s.slice(k.length);
+  }
+  return bare(new URL(path, t.dir).href);
+}
 export async function resolve(s, c, next) {
+  const n = npm(s);
+  if (n) return { url: n, shortCircuit: true };
   let m = /^@([a-z0-9._-]+)\\/(.+)$/.exec(s);
   if (m && MAP[m[1]]) return { url: bare(new URL(m[2], MAP[m[1]]).href), shortCircuit: true };
   if (s.startsWith('/widgets/shared/') && MAP.shared) return { url: bare(new URL(s.slice(16), MAP.shared).href), shortCircuit: true };
@@ -144,6 +207,7 @@ if (WRITE) await writeLock(origin);
 if (flag('--lock-only')) process.exit(0);
 rmSync(join(REPO, '.ci'), { recursive: true, force: true });
 await materialise(origin);
+await loadNpmTables(origin, true);
 const work = join(REPO, '.ci/widgets', TYPE);
 cpSync('app', work, { recursive: true });
 const tests = readdirSync('test').filter((f) => f.endsWith('.test.mjs') && (!ONLY || ONLY.includes(f))).sort();
@@ -156,7 +220,7 @@ const hook = join(REPO, '.ci/register.mjs');
 // resolves to one URL with no cache key, whoever names it and with whichever '?v=' (a release tree re-keys the app's
 // own imports by content, a test still names the portal's numbers). One file is one module, as on the page.
 const pre = existsSync(join(libDir('shared'), 'params/node-widgets.mjs')) && LIBS.shared ? `await import(${JSON.stringify(pathToFileURL(join(libDir('shared'), 'params/node-widgets.mjs')).href)});\n` : '';
-writeFileSync(hook, pre + `import { register } from 'node:module';\nregister('data:text/javascript,' + encodeURIComponent(${JSON.stringify(HOOK)}));\n`);
+writeFileSync(hook, pre + `import { register } from 'node:module';\nregister('data:text/javascript,' + encodeURIComponent(${JSON.stringify(hookSource())}));\n`);
 let failed = 0;
 for (const t of tests) {
   const t0 = Date.now();

@@ -127,20 +127,27 @@ from before, releases nothing.
 
 ## Test an app
 
-`test.yml` (from `v1.1`) runs an app repository's check and its tests against exactly the libraries the app loads.
+`test.yml` (from `v1.1`; `v1.2` adds vendored npm packages) runs an app repository's check and its tests against exactly the libraries the app loads.
 Call it from `.github/workflows/check.yml` (see `examples/caller-test.yml`):
 
 ```yaml
 jobs:
   check:
-    uses: robutlerai/app-ci/.github/workflows/test.yml@v1.1
+    uses: robutlerai/app-ci/.github/workflows/test.yml@v1.2
 ```
 
 It runs `test/check.mjs`, then every `test/*.test.mjs` through `test-libs/run.mjs`. `app/widget.json` `libs` pins each
 library release by the hash of its whole tree; `test/libs.lock.json` records the sha256 of every library file the tests
 need. The job fetches those files from the library origin by that root, refuses any byte that differs from the lock,
 and lays them beside a copy of `app/`, so a test imports `../shared/x` and the app's own `@shared/x` from the pinned
-release, as it did inside the portal. A library pinned as an npm package is not fetched.
+release, as it did inside the portal.
+
+From `v1.2` a vendored npm package pinned with its root (`"yjs": "npm:yjs@13.6.30#<root>"`, the form a release
+writes) is fetched the same way, from `<lib origin>/lib/npm/<package>/<root>/`, and a test's bare `import 'yjs'`
+resolves through that release's `provenance.json` import table, as the app's frame does. A package reaching another
+by bare specifier (yjs reaches lib0) gets the other's pin, so every package a test touches has to be pinned in
+`libs`. The lock records each package's files under `npm:<package>`, with its `provenance.json` and `package.json`.
+A pin without a root, or a bare specifier no pinned package answers, fails the run with its name.
 
 Write the lock once, and again whenever a library pin changes, then commit it:
 

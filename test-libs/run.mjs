@@ -127,15 +127,22 @@ function intoLib(spec, from /* [lib, path] or null for an app/test file */) {
 }
 
 // Each pinned package's import table, from its provenance.json (fetched when writing the lock, read from the
-// materialised tree when running, where the lock has already checked its bytes).
+// materialised tree when running, where the lock has already checked its bytes). When running, only the packages the
+// lock holds are materialised, so only theirs are read: an app pins every package its frames load, and a test reaches
+// few of them (a pin no test imports has no lock entry, and asking for its provenance would fail every run). A test
+// that imports a pinned package the lock does not hold finds no mapping and fails on the import, which names it.
 async function loadNpmTables(origin, fromDisk) {
+  const locked = fromDisk ? new Set(Object.keys(JSON.parse(readFileSync(LOCK, 'utf8'))).filter(isNpm)) : null;
+  const skipped = [];
   for (const name of Object.keys(LIBS).filter(isNpm)) {
+    if (locked && !locked.has(name)) { skipped.push(name.slice(4)); continue; }
     const bytes = fromDisk ? (existsSync(join(libDir(name), 'provenance.json')) ? readFileSync(join(libDir(name), 'provenance.json')) : null) : await get(origin, name, 'provenance.json');
     if (!bytes) die(`${name} ${LIBS[name]} has no provenance.json`);
     const p = JSON.parse(bytes.toString('utf8'));
     if (p.package !== name.slice(4)) die(`${name} ${LIBS[name]}: provenance.json is for ${p.package}`);
     NPM_IMPORTS[name.slice(4)] = Object.fromEntries(Object.entries(p.imports || {}).filter(([k, v]) => typeof v === 'string' && (k === p.package || k.startsWith(p.package + '/'))));
   }
+  if (skipped.length) console.log(`test-libs: pinned, not reached by any test (not materialised): ${skipped.join(', ')}`);
 }
 
 async function writeLock(origin) {

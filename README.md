@@ -147,7 +147,10 @@ writes) is fetched the same way, from `<lib origin>/lib/npm/<package>/<root>/`, 
 resolves through that release's `provenance.json` import table, as the app's frame does. A package reaching another
 by bare specifier (yjs reaches lib0) gets the other's pin, so every package a test touches has to be pinned in
 `libs`. The lock records each package's files under `npm:<package>`, with its `provenance.json` and `package.json`.
-A pin without a root, or a bare specifier no pinned package answers, fails the run with its name.
+A pin without a root (the draft form) is listed and not fetched; a bare specifier no pinned package answers, or an
+`npm:` value that is neither form or whose key is not its package, fails the run with its name. The resolver refuses a
+provenance path that is absolute, scheme-qualified or climbs with `..`, and anything that lands outside the package's
+folder; its tests run with `node --test test-libs/`.
 
 Write the lock once, and again whenever a library pin changes, then commit it:
 

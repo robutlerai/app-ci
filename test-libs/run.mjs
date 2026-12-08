@@ -36,6 +36,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, write
 import { dirname, join, posix, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import { resolveNpm } from './npm-resolve.mjs';
 
 const argv = process.argv.slice(2);
 const flag = (n) => argv.includes(n);
@@ -55,10 +56,20 @@ const LIBS = Object.fromEntries(Object.entries(manifest.libs || {}).filter(([n, 
 // Vendored npm packages pinned by root: the `libs` key must BE the package (the platform's rule), and the value carries
 // the root its release froze. Keyed in this script as 'npm:<package>', which no first-party name can spell.
 const NPM_PIN_RE = /^npm:((?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*)@([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+esm)?)#([0-9a-f]{64})$/;
+// A draft pin (no root) is the platform's other legal form: it follows the newest release of that version, so there
+// is no fixed tree to fetch, and it is listed, not materialised. Anything else that starts with 'npm:' is a typo or a
+// key that is not its package, and fails the run by name rather than reading as "not pinned".
+const NPM_DRAFT_RE = /^npm:((?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*)@([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+esm)?)$/;
+const DRAFT = [];
 for (const [n, v] of Object.entries(manifest.libs || {})) {
-  const m = typeof v === 'string' ? NPM_PIN_RE.exec(v) : null;
-  if (m && m[1] === n) LIBS['npm:' + n] = m[3];
+  if (typeof v !== 'string' || !v.startsWith('npm:')) continue;
+  const m = NPM_PIN_RE.exec(v) || NPM_DRAFT_RE.exec(v);
+  if (!m) die(`app/widget.json libs.${n} is ${JSON.stringify(v)}, which is no npm pin (npm:<package>@<version>[#<root>])`);
+  if (m[1] !== n) die(`app/widget.json libs.${n} pins ${m[1]}; an npm pin's key must be its package`);
+  if (m[3]) LIBS['npm:' + n] = m[3];
+  else DRAFT.push(n);
 }
+if (DRAFT.length) console.log('test-libs: not materialised (pinned without a root): ' + DRAFT.join(', '));
 const isNpm = (name) => name.startsWith('npm:');
 const libDir = (name) => (name === 'shared' ? join(REPO, '.ci/widgets/shared') : isNpm(name) ? join(REPO, '.ci/npm', name.slice(4)) : join(REPO, '.ci/lib', name));
 // provenance.json `imports` of each pinned package, filled before any walk or run: bare specifier -> path in its tree.
@@ -180,20 +191,9 @@ const MAP = ${JSON.stringify(Object.fromEntries(Object.keys(LIBS).filter((n) => 
 const NPM = ${JSON.stringify(Object.fromEntries(Object.keys(NPM_IMPORTS).map((p) => [p, { dir: pathToFileURL(libDir('npm:' + p) + '/').href, imports: NPM_IMPORTS[p] }])))};
 const CI = ${JSON.stringify(pathToFileURL(join(REPO, '.ci') + '/').href)};
 const bare = (u) => { const x = new URL(u); x.search = ''; x.hash = ''; return x.href; };
-function npm(s) {
-  const p = /^((?:@[a-z0-9][a-z0-9._-]*\\/)?[a-z0-9][a-z0-9._-]*)(?:\\/|$)/.exec(s);
-  const t = p && NPM[p[1]];
-  if (!t) return null;
-  let path = typeof t.imports[s] === 'string' ? t.imports[s] : null;
-  if (path === null) {
-    const k = Object.keys(t.imports).filter((x) => x.endsWith('/') && s.startsWith(x)).sort((a, b) => b.length - a.length)[0];
-    if (k === undefined) throw new Error('test-libs: ' + s + ' is not an entry of the pinned ' + p[1]);
-    path = (t.imports[k] ? t.imports[k].replace(/\\/?$/, '/') : '') + s.slice(k.length);
-  }
-  return bare(new URL(path, t.dir).href);
-}
+${resolveNpm.toString()}
 export async function resolve(s, c, next) {
-  const n = npm(s);
+  const n = resolveNpm(s, NPM);
   if (n) return { url: n, shortCircuit: true };
   let m = /^@([a-z0-9._-]+)\\/(.+)$/.exec(s);
   if (m && MAP[m[1]]) return { url: bare(new URL(m[2], MAP[m[1]]).href), shortCircuit: true };

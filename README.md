@@ -125,6 +125,35 @@ as a peer is already served. A peer that is not served refuses the release and i
 move forward only: a tag that is not newer than every tag the library was released from, or a commit it was released
 from before, releases nothing.
 
+## Test an app
+
+`test.yml` (from `v1.1`) runs an app repository's check and its tests against exactly the libraries the app loads.
+Call it from `.github/workflows/check.yml` (see `examples/caller-test.yml`):
+
+```yaml
+jobs:
+  check:
+    uses: robutlerai/app-ci/.github/workflows/test.yml@v1.1
+```
+
+It runs `test/check.mjs`, then every `test/*.test.mjs` through `test-libs/run.mjs`. `app/widget.json` `libs` pins each
+library release by the hash of its whole tree; `test/libs.lock.json` records the sha256 of every library file the tests
+need. The job fetches those files from the library origin by that root, refuses any byte that differs from the lock,
+and lays them beside a copy of `app/`, so a test imports `../shared/x` and the app's own `@shared/x` from the pinned
+release, as it did inside the portal. A library pinned as an npm package is not fetched.
+
+Write the lock once, and again whenever a library pin changes, then commit it:
+
+```sh
+node <app-ci>/test-libs/run.mjs --write-lock
+```
+
+It follows the imports of `app/` and `test/` into each release and adds `test/libs.json`, which lists the files a test
+reads by a name it builds (a `.wasm`, a `.json`): `{ "shared": ["cad/reda_soft.wasm"] }`. Add `.ci/` to `.gitignore`.
+
+`test.yml` releases nothing and asks the portal for nothing, so its version is not on the portal's list of reviewed
+versions. Keep calling `release.yml@v1` for releases.
+
 ## Versions of this workflow
 
 The portal accepts a run of this workflow only when both of these hold:

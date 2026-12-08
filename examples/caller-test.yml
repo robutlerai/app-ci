@@ -1,0 +1,13 @@
+# .github/workflows/check.yml in an app repository: the check and the tests on every push and pull request.
+name: Check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    uses: robutlerai/app-ci/.github/workflows/test.yml@v1.1

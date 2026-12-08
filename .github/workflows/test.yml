@@ -1,0 +1,53 @@
+# The Robutler app test workflow (reusable, app-ci v1.1).
+#
+# An app's repository calls this from its check workflow. It runs the repository's own check (test/check.mjs), then
+# every test/*.test.mjs against exactly the libraries the app loads: app/widget.json `libs` pins each library release by
+# the hash of its tree, and test/libs.lock.json records the sha256 of every library file the tests need. The files are
+# fetched from the Robutler library origin by that root, checked against the lock, and laid beside a copy of app/, so
+# the tests import them the way they did inside the portal (test-libs/run.mjs says how). A byte that differs from the
+# lock fails the job before any test runs.
+#
+# It reads nothing secret, needs no token, and only reads from the calling repository.
+name: Test a Robutler app
+
+on:
+  workflow_call:
+    inputs:
+      portal:
+        description: 'The portal whose library origin serves the pinned releases. Any environment serving the root serves the same bytes; the lock checks them.'
+        required: false
+        type: string
+        default: https://dev.robutler.net
+      app-ci-ref:
+        description: 'The app-ci version whose test runner is used. Keep it equal to the version in your uses: line.'
+        required: false
+        type: string
+        default: v1.1
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Check and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: robutlerai/app-ci
+          ref: ${{ inputs.app-ci-ref }}
+          path: .app-ci
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Repository check
+        run: node test/check.mjs
+      - name: Tests against the pinned libraries
+        env:
+          ROBUTLER_PORTAL: ${{ inputs.portal }}
+        run: |
+          if ls test/*.test.mjs >/dev/null 2>&1; then node .app-ci/test-libs/run.mjs; else echo "no test/*.test.mjs"; fi

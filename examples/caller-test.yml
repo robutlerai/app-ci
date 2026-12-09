@@ -10,4 +10,4 @@ permissions:
 
 jobs:
   check:
-    uses: robutlerai/app-ci/.github/workflows/test.yml@v1.2
+    uses: robutlerai/app-ci/.github/workflows/test.yml@v1.3

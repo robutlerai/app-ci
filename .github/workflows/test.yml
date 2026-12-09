@@ -22,7 +22,7 @@ on:
         description: 'The app-ci version whose test runner is used. Keep it equal to the version in your uses: line.'
         required: false
         type: string
-        default: v1.2
+        default: v1.3
 
 permissions:
   contents: read
@@ -44,6 +44,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # v1.3: a repository may bring its own test-only packages (a DOM for a test that needs one, jsdom) through a
+      # package-lock.json. They install exactly as locked, with no install scripts, and only a bare import that no
+      # pinned library answers reaches them: a library the app loads is still always the pinned release.
+      - name: The repository's own test packages
+        run: |
+          if [ -f package-lock.json ]; then npm ci --ignore-scripts --no-audit --no-fund; else echo "no package-lock.json"; fi
       - name: Repository check
         run: node test/check.mjs
       - name: Tests against the pinned libraries

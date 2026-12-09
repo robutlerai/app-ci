@@ -127,14 +127,19 @@ from before, releases nothing.
 
 ## Test an app
 
-`test.yml` (from `v1.1`; `v1.2` adds vendored npm packages) runs an app repository's check and its tests against exactly the libraries the app loads.
+`test.yml` (from `v1.1`; `v1.2` adds vendored npm packages; `v1.3` installs the repository's own locked test packages) runs an app repository's check and its tests against exactly the libraries the app loads.
 Call it from `.github/workflows/check.yml` (see `examples/caller-test.yml`):
 
 ```yaml
 jobs:
   check:
-    uses: robutlerai/app-ci/.github/workflows/test.yml@v1.2
+    uses: robutlerai/app-ci/.github/workflows/test.yml@v1.3
 ```
+
+From `v1.3`, a repository with a `package-lock.json` gets `npm ci --ignore-scripts` before its tests, so a test may
+import a package of its own that no library provides (jsdom for a test that needs a DOM). Only a bare import that no
+pinned library answers reaches it; the app's libraries always come from the pinned release. Keep those packages in
+`devDependencies`, and add `node_modules/` to `.gitignore`.
 
 It runs `test/check.mjs`, then every `test/*.test.mjs` through `test-libs/run.mjs`. `app/widget.json` `libs` pins each
 library release by the hash of its whole tree; `test/libs.lock.json` records the sha256 of every library file the tests
